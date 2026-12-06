@@ -1,0 +1,172 @@
+import json
+from collections import OrderedDict
+from pathlib import Path
+
+import numpy as np
+import torch
+from PySide6.QtCore import QObject, QRunnable, Signal
+
+from core.dataset import discover, read_image
+from core.detector import Detector
+from core.feature_bank import FeatureBank
+from core.feature_extractor import FeatureExtractor, crop_instance
+from core.project import Instance, clip_box, from_yolo, write_json
+from core.segmenter import Segmenter
+
+
+class Signals(QObject):
+    result = Signal(object)
+    error = Signal(str)
+    progress = Signal(str, int, int)
+
+
+class Job(QRunnable):
+    def __init__(self, operation):
+        super().__init__()
+        self.signals = Signals()
+        self.operation = operation
+
+    def run(self):
+        try:
+            value = self.operation(self.signals.progress.emit)
+        except Exception as error:
+            self.signals.error.emit(f"{type(error).__name__}: {error}")
+        else:
+            self.signals.result.emit(value)
+
+
+class Engine:
+    def __init__(self, project):
+        self.project = project
+        self.settings = project.settings
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.extractor = self.detector = self.segmenter = None
+        self.features = OrderedDict()
+        self.masks = OrderedDict()
+        self.mask_bytes = 0
+        self.bank = None
+
+    def encoder(self):
+        if self.extractor is None:
+            self.extractor = FeatureExtractor(self.device, self.settings["dino_directory"],
+                                              self.settings.get("dino_profile", "satellite"))
+        return self.extractor
+
+    def prepare(self, progress, cancelled):
+        progress("Scanning annotation images", 0, 0)
+        keys = self.project.index_images()
+        if not keys:
+            raise ValueError(f"No annotation images found in {self.settings['images']}.")
+        if self.project.config_path.is_file():
+            progress("Loading saved feature bank", 0, 0)
+            self.bank = FeatureBank.load(self.project.bank_path)
+            if [str(i) for i in self.bank.ids] != sorted(self.settings["classes"], key=int):
+                raise ValueError("Saved class mappings and feature bank disagree.")
+            annotated = {key for key in keys if self.project.label_path(key).is_file()}
+            return keys, annotated
+
+        progress("Discovering reference annotations", 0, 0)
+        names, grouped = discover(self.settings["reference"])
+        total = sum(map(len, grouped.values()))
+        if not total:
+            raise ValueError("The reference dataset has no labeled instances.")
+        if cancelled.is_set():
+            return None
+        progress("Loading DINOv3", 0, total)
+        encoder = self.encoder()
+        features = np.empty((total, encoder.dimension), dtype=np.float32)
+        labels = np.empty(total, dtype=np.int64)
+        crops, classes, done = [], [], 0
+
+        def flush():
+            nonlocal done
+            features[done:done+len(crops)] = encoder.encode_batch(crops)
+            labels[done:done+len(crops)] = classes
+            done += len(crops)
+            crops.clear()
+            classes.clear()
+            progress("Extracting instance embeddings", done, total)
+
+        for path, rows in grouped.items():
+            if cancelled.is_set():
+                return None
+            image = read_image(path)
+            h, w = image.shape[:2]
+            for idx, raw, normalized in rows:
+                box = from_yolo(raw, w, h) if normalized else clip_box(raw, w, h)
+                if box is None:
+                    raise ValueError(f"Invalid reference box {raw} in {path}.")
+                if idx not in names:
+                    raise ValueError(f"Unknown class {idx} in {path}.")
+                crops.append(encoder.preprocess(crop_instance(image, box, self.settings["margin"])))
+                classes.append(idx)
+                if len(crops) == encoder.batch_size:
+                    flush()
+        if crops:
+            flush()
+        if cancelled.is_set():
+            return None
+        progress("Saving feature bank and class mappings", done, total)
+        self.bank = FeatureBank.build(features, labels, names)
+        self.bank.save(self.project.bank_path)
+        self.project.save({str(k): v for k, v in names.items()})
+        return keys, set()
+
+    def open_image(self, key):
+        if self.segmenter is not None:
+            self.segmenter.activate(key)
+        image = read_image(Path(self.settings["images"]) / key)
+        h, w = image.shape[:2]
+        return image, self.project.load_labels(key, w, h)
+
+    def detect(self, key, image):
+        size, checkpoint = self.settings["detector_size"], self.settings["detector_checkpoint"]
+        cache = self.project.detection_path(key, size, checkpoint)
+        if cache.is_file():
+            boxes = json.loads(cache.read_text(encoding="utf-8"))
+        else:
+            if self.detector is None:
+                self.detector = Detector(self.settings["detector_workspace"], checkpoint, size, self.device)
+            boxes = self.detector.predict(image)[:, :4].tolist()
+            # Cross-class duplicate rectangles do not convey a distinct unlabeled proposal.
+            boxes = list(dict.fromkeys(tuple(box) for box in boxes))
+            write_json(cache, boxes)
+        return [Instance(tuple(box)) for box in boxes]
+
+    def embed(self, key, image, boxes):
+        pending = list(dict.fromkeys(box for box in boxes if (key, box) not in self.features))
+        if pending:
+            encoder = self.encoder()
+            for start in range(0, len(pending), encoder.batch_size):
+                batch = pending[start:start+encoder.batch_size]
+                crops = [crop_instance(image, box, self.settings["margin"]) for box in batch]
+                for box, feature in zip(batch, encoder.encode(crops)):
+                    self.features[key, box] = feature
+                    if len(self.features) > 8192:
+                        self.features.popitem(last=False)
+
+    def suggest(self, key, image, box):
+        self.embed(key, image, [box])
+        self.features.move_to_end((key, box))
+        return self.bank.suggest(self.features[key, box])
+
+    def segment(self, key, image, point=None, box=None):
+        cache_key = (key, box, point)
+        if cache_key not in self.masks:
+            if self.segmenter is None:
+                self.segmenter = Segmenter(self.settings["sam_checkpoint"], self.settings["sam_variant"], self.device)
+            self.remember_mask(cache_key, self.segmenter.predict(key, image, point=point, box=box))
+        self.masks.move_to_end(cache_key)
+        result = self.masks[cache_key]
+        if box is None:
+            self.remember_mask((key, result[0], None), result)
+        return result
+
+    def remember_mask(self, key, value):
+        if key in self.masks:
+            return
+        self.masks[key] = value
+        self.mask_bytes += value[1][2].nbytes
+        while len(self.masks) > 1 and (self.mask_bytes > 64 * 1024**2 or len(self.masks) > 512):
+            _, removed = self.masks.popitem(last=False)
+            self.mask_bytes -= removed[1][2].nbytes
