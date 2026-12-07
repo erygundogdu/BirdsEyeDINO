@@ -1,3 +1,4 @@
+import hashlib
 import json
 from collections import OrderedDict
 from pathlib import Path
@@ -8,9 +9,9 @@ from PySide6.QtCore import QObject, QRunnable, Signal
 
 from core.dataset import discover, read_image
 from core.detector import Detector
-from core.feature_bank import FeatureBank
+from core.feature_bank import FeatureBank, KNNIndex
 from core.feature_extractor import FeatureExtractor, crop_instance
-from core.project import Instance, clip_box, from_yolo, write_json
+from core.project import Instance, atomic_write, clip_box, from_yolo, write_json
 from core.segmenter import Segmenter
 
 
@@ -45,6 +46,7 @@ class Engine:
         self.masks = OrderedDict()
         self.mask_bytes = 0
         self.bank = None
+        self.knn = None
 
     def encoder(self):
         if self.extractor is None:
@@ -63,6 +65,13 @@ class Engine:
             if [str(i) for i in self.bank.ids] != sorted(self.settings["classes"], key=int):
                 raise ValueError("Saved class mappings and feature bank disagree.")
             annotated = {key for key in keys if self.project.label_path(key).is_file()}
+            self.knn = KNNIndex(self.bank, self.device)
+            progress("Loading accepted examples", 0, len(annotated))
+            for key in keys:
+                if cancelled.is_set():
+                    return None
+                if key in annotated:
+                    self.restore_accepted(key)
             return keys, annotated
 
         progress("Discovering reference annotations", 0, 0)
@@ -108,6 +117,7 @@ class Engine:
             return None
         progress("Saving feature bank and class mappings", done, total)
         self.bank = FeatureBank.build(features, labels, names)
+        self.knn = KNNIndex(self.bank, self.device)
         self.bank.save(self.project.bank_path)
         self.project.save({str(k): v for k, v in names.items()})
         return keys, set()
@@ -145,10 +155,44 @@ class Engine:
                     if len(self.features) > 8192:
                         self.features.popitem(last=False)
 
+    def encode_boxes(self, key, image, boxes):
+        vectors = []
+        for start in range(0, len(boxes), 256):
+            batch = boxes[start:start + 256]
+            self.embed(key, image, batch)
+            vectors.extend(self.features[key, box] for box in batch)
+        return np.asarray(vectors, dtype=np.float32).reshape(-1, self.bank.features.shape[1])
+
     def suggest(self, key, image, box):
-        self.embed(key, image, [box])
-        self.features.move_to_end((key, box))
-        return self.bank.suggest(self.features[key, box])
+        return self.knn.vote(self.encode_boxes(key, image, [box]), key)[0]
+
+    def restore_accepted(self, key):
+        content = self.project.label_path(key).read_bytes()
+        if not content:
+            return
+        digest = hashlib.sha256(content).hexdigest()
+        path = self.project.accepted_path(key)
+        if path.is_file():
+            with np.load(path, allow_pickle=False) as saved:
+                if saved["label_digest"].item() == digest:
+                    self.knn.replace(key, saved["features"], saved["labels"])
+                    return
+        image, instances = self.open_image(key)
+        self.learn(key, image, instances, content)
+
+    def learn(self, key, image, instances, content, vectors=None):
+        labels = np.asarray([instance.class_id for instance in instances], dtype=np.int64)
+        if vectors is None:
+            vectors = self.encode_boxes(key, image, [instance.box for instance in instances])
+        if self.project.label_path(key).read_bytes() != content:
+            return
+        path = self.project.accepted_path(key)
+        if len(labels):
+            digest = hashlib.sha256(content).hexdigest()
+            atomic_write(path, lambda stream: np.savez(stream, features=vectors, labels=labels, label_digest=digest))
+        else:
+            path.unlink(missing_ok=True)
+        self.knn.replace(key, vectors, labels)
 
     def segment(self, key, image, point=None, box=None):
         cache_key = (key, box, point)

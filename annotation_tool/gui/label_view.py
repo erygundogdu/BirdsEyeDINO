@@ -88,15 +88,12 @@ class LabelView(QWidget):
         self.coords.setObjectName("muted")
         self.coords.setWordWrap(True)
         row.addWidget(self.coords)
-        self.suggestions = []
-        for title in ("Suggested Class 1 · Centroid", "Suggested Class 2 · KNN"):
-            heading = QLabel(title)
-            heading.setObjectName("muted")
-            label = QLabel("—")
-            label.setWordWrap(True)
-            self.suggestions.append(label)
-            row.addWidget(heading)
-            row.addWidget(label)
+        heading = QLabel("KNN suggestion")
+        heading.setObjectName("muted")
+        self.suggestion = QLabel("—")
+        self.suggestion.setWordWrap(True)
+        row.addWidget(heading)
+        row.addWidget(self.suggestion)
         row.addWidget(QLabel("Assigned class"))
         self.classes = QComboBox()
         self.classes.setPlaceholderText("Choose a class")
@@ -287,8 +284,7 @@ class LabelView(QWidget):
         self.mask.setChecked(existing_mask is not None)
         self.mask.blockSignals(False)
         self.crop.clear()
-        for field in self.suggestions:
-            field.setText("Computing…" if instance else "—")
+        self.suggestion.setText("Computing…" if instance else "—")
         if instance is None:
             self.coords.setText("—")
             self.crop.setText("Select a bounding box")
@@ -313,13 +309,13 @@ class LabelView(QWidget):
         self.update_actions()
 
     def show_suggestions(self, suggestions):
-        (centroid, cosine), (knn, confidence) = suggestions
-        self.suggestions[0].setText(f"{centroid} · {self.names[str(centroid)]}\nCosine similarity {cosine:.4f}")
-        self.suggestions[1].setText(f"{knn} · {self.names[str(knn)]}\nVoting confidence {confidence:.1%}")
+        knn, confidence = suggestions
+        self.suggestion.setText(f"{knn} · {self.names[str(knn)]}\nVoting confidence {confidence:.1%}")
+        if self.classes.currentIndex() < 0:
+            self.classes.setCurrentIndex(self.classes.findData(knn))
 
     def suggestion_failed(self, error):
-        for field in self.suggestions:
-            field.setText("Unavailable")
+        self.suggestion.setText("Unavailable")
         self.message(error)
 
     def add_box(self, box, mask=None):
@@ -385,14 +381,24 @@ class LabelView(QWidget):
                    priority=2, valid=lambda: self.selection == token)
 
     def save(self):
+        key, image = self.key, self.image
+        instances = [Instance(row.box, row.class_id) for row in self.canvas.instances if row.class_id is not None]
         try:
-            h, w = self.image.shape[:2]
-            self.project.save_labels(self.key, self.canvas.instances, w, h)
+            h, w = image.shape[:2]
+            content = self.project.save_labels(key, instances, w, h)
         except OSError as error:
             QMessageBox.warning(self, "Could Not Save Annotations", str(error))
             return False
-        self.annotated.add(self.key)
-        self.items[self.key].setText(self.item_text(self.key))
+        self.annotated.add(key)
+        self.items[key].setText(self.item_text(key))
+        generation = self.generation
+
+        def failed(error):
+            if self.generation == generation:
+                self.message(f"Label saved. Could not update KNN examples: {error}")
+
+        self.submit(lambda _: self.engine.learn(key, image, instances, content),
+                    lambda _: None, failed, priority=4)
         return True
 
     def accept_class(self):

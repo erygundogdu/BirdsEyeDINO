@@ -81,7 +81,7 @@ class MainWindow(QMainWindow):
             self.prepare(dialog.project)
 
     def open_project(self):
-        filename, _ = QFileDialog.getOpenFileName(self, "Open Project", "", "Project configuration (*.json)")
+        filename, _ = QFileDialog.getOpenFileName(self, "Open Project", "", "Project configuration (*.json *.yaml *.yml)")
         if filename:
             try:
                 project = Project.load(filename)
@@ -154,8 +154,7 @@ class MainWindow(QMainWindow):
         self.cancelled.set()
         if self.label_view is not None:
             self.label_view.generation += 1
-        self.pool.clear()
-        if self.pool.activeThreadCount():
+        if self.jobs or self.pool.activeThreadCount():
             self.closing = True
             self.centralWidget().setEnabled(False)
             self.setWindowTitle("Finishing background work…")

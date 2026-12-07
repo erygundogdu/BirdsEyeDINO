@@ -6,6 +6,8 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+import yaml
+
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 
 
@@ -56,8 +58,12 @@ class Project:
     @classmethod
     def load(cls, path):
         path = Path(path).resolve()
-        settings = json.loads(path.read_text(encoding="utf-8"))
-        if settings.get("version") != 1:
+        text = path.read_text(encoding="utf-8-sig")
+        try:
+            settings = yaml.safe_load(text) if path.suffix.lower() in {".yaml", ".yml"} else json.loads(text)
+        except yaml.YAMLError as error:
+            raise ValueError(f"Invalid project YAML: {path}") from error
+        if not isinstance(settings, dict) or settings.get("version") != 1 or "classes" not in settings:
             raise ValueError("Unsupported project format.")
         return cls(path, settings)
 
@@ -71,7 +77,11 @@ class Project:
 
     def save(self, classes):
         self.settings["classes"] = classes
-        write_json(self.config_path, self.settings)
+        if self.config_path.suffix.lower() in {".yaml", ".yml"}:
+            data = yaml.safe_dump(self.settings, sort_keys=False).encode("utf-8")
+            atomic_write(self.config_path, lambda stream: stream.write(data))
+        else:
+            write_json(self.config_path, self.settings)
 
     def image_key(self, path):
         return Path(path).relative_to(self.settings["images"]).as_posix()
@@ -82,8 +92,13 @@ class Project:
         duplicate = self.label_conflicts.get(key)
         return path if not duplicate else path.with_name(relative.name + ".txt")
 
+    def accepted_path(self, key):
+        return self.root / "accepted_features" / self.label_path(key).relative_to(self.root / "labels").with_suffix(".npz")
+
     def index_images(self):
-        keys = [self.image_key(p) for p in images(self.settings["images"])]
+        manifest = self.settings.get("image_manifest")
+        keys = ((self.root / manifest).read_text(encoding="utf-8").splitlines() if manifest else
+                [self.image_key(p) for p in images(self.settings["images"])])
         counts = {}
         for key in keys:
             stem = str(Path(key).with_suffix("")).casefold()
@@ -114,7 +129,15 @@ class Project:
             x1, y1, x2, y2 = instance.box
             values = ((x1+x2)/(2*width), (y1+y2)/(2*height), (x2-x1)/width, (y2-y1)/height)
             lines.append(f"{instance.class_id} " + " ".join(f"{v:.10f}" for v in values) + "\n")
-        atomic_write(self.label_path(key), lambda stream: stream.write("".join(lines).encode("ascii")))
+        content = "".join(lines).encode("ascii")
+        path = self.label_path(key)
+        if path.is_file() and path.read_bytes() == content:
+            return content
+        for manifest in self.settings.get("yolo_manifests", []):
+            # This YOLOv7 fork reuses an existing label cache without checking its inputs.
+            (self.root / manifest).with_suffix(".cache").unlink(missing_ok=True)
+        atomic_write(path, lambda stream: stream.write(content))
+        return content
 
     def detection_path(self, key, size, checkpoint):
         source = (Path(self.settings["images"]) / key).stat()
