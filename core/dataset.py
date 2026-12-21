@@ -19,7 +19,7 @@ def read_image(path):
     return image
 
 
-def discover(root):
+def discover(root, ship_level=3):
     """Return class names and image-grouped instances; YOLO boxes stay normalized."""
     root = Path(root)
     paths = images(root)
@@ -55,7 +55,8 @@ def discover(root):
             coco.append((path, data))
     grouped = defaultdict(list)
     if coco:
-        ship = [(path, data) for path, data in coco if re.search(r"bnbox_level[_-]?3\b", path.stem, re.I)]
+        ship = [(path, data) for path, data in coco
+                if re.search(rf"bnbox_level[_-]?{ship_level}\b", path.stem, re.I)]
         coco = ship or coco
         names, seen = {}, set()
         for path, data in coco:
