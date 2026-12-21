@@ -133,16 +133,28 @@ def main():
     parser.add_argument("output", type=Path, help="New directory")
     parser.add_argument("--labels", type=Path, help="Import YOLO labels with class 1 pending")
     parser.add_argument("--training", type=Path, help="Training image keys relative to the image directory")
+    parser.add_argument("--vlm", action="store_true", help="Generate CLIP + DINO proposals instead of margin flags")
+    parser.add_argument("--clip", default="openai/clip-vit-base-patch32", help="Hugging Face CLIP ID or local folder")
+    parser.add_argument("--anchors", type=Path, help="Optional CSV of reviewed training examples")
+    parser.add_argument("--cuda", action="store_true", help="Use CUDA during batch processing if available")
     args = parser.parse_args()
+    if args.anchors and not args.vlm:
+        parser.error("--anchors requires --vlm")
     source = Project.load(args.project)
     project = prepare_copy(source, args.output, args.labels, args.training)
+    project.settings["cpu_only"] = not args.cuda
     engine = Engine(project)
     keys, _ = engine.prepare(lambda *_: None, Event())
     old_cache = source.settings.get("margin_vectors")
     stream = batches(project, engine, keys, source.root / old_cache if old_cache else None)
-    snapshot = margins(project, engine, stream)
+    if args.vlm:
+        from core.ship_vlm import ShipCLIP, proposals
+        snapshot = proposals(project, engine, stream, ShipCLIP(args.clip, engine.device), args.anchors)
+    else:
+        snapshot = margins(project, engine, stream)
     write_json(project.root / "snapshot.json", snapshot)
     project.settings["margin_snapshot"] = "snapshot.json"
+    project.settings["cpu_only"] = True
     project.save(CLASSES)
     print(f"Open {project.config_path}")
 
