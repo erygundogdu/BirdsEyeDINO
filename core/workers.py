@@ -40,7 +40,7 @@ class Engine:
     def __init__(self, project):
         self.project = project
         self.settings = project.settings
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.device = torch.device("cuda" if not self.settings.get("cpu_only") and torch.cuda.is_available() else "cpu")
         self.extractor = self.detector = self.segmenter = None
         self.features = OrderedDict()
         self.masks = OrderedDict()
@@ -64,6 +64,36 @@ class Engine:
             self.bank = FeatureBank.load(self.project.bank_path)
             if [str(i) for i in self.bank.ids] != sorted(self.settings["classes"], key=int):
                 raise ValueError("Saved class mappings and feature bank disagree.")
+            if self.settings.get("review_source"):
+                if self.settings.get("learn_manifest"):
+                    manifest = self.project.root / self.settings["learn_manifest"]
+                    self.training_keys = set(manifest.read_text().splitlines())
+                    # A saved snapshot may itself consist entirely of reviewed
+                    # images. Only independent reference rows stay in the base.
+                    mask_path = self.settings.get("reference_mask")
+                    mask = (np.load(self.project.root / mask_path, allow_pickle=False)
+                            if mask_path else np.zeros(len(self.bank.labels), dtype=bool))
+                    base = FeatureBank.build(self.bank.features[mask], self.bank.labels[mask], self.bank.ids)
+                    self.knn = KNNIndex(base, self.device)
+                    saved = [json.loads(f.read_text())["key"] for f in
+                             (self.project.root / "progress").rglob("*.json")]
+                    for n, key in enumerate(saved):
+                        if cancelled.is_set():
+                            return None
+                        if key in self.training_keys:
+                            progress("Restoring training examples", n, len(saved))
+                            self.restore_accepted(key)
+                    live = self.knn.labels[:self.knn.size] >= 0
+                    extra = self.knn.features[:self.knn.size][live].cpu().numpy()
+                    labels = self.knn.labels[:self.knn.size][live].cpu().numpy()
+                    self.bank = FeatureBank.build(np.concatenate((base.features, extra)),
+                                                  np.concatenate((base.labels, labels)), self.bank.ids)
+                    return keys, self.project.completed
+                self.knn = KNNIndex(self.bank, self.device)
+                owners = json.loads((self.project.root / self.settings["feature_owners"]).read_text())
+                for i, key in enumerate(owners):
+                    self.knn.excluded.setdefault(key, []).append(i)
+                return keys, self.project.completed
             annotated = {key for key in keys if self.project.label_path(key).is_file()}
             self.knn = KNNIndex(self.bank, self.device)
             progress("Loading accepted examples", 0, len(annotated))
@@ -127,6 +157,16 @@ class Engine:
             self.segmenter.activate(key)
         image = read_image(Path(self.settings["images"]) / key)
         h, w = image.shape[:2]
+        if self.settings.get("margin_vectors"):
+            path = self.project.root / self.settings["margin_vectors"] / Path(key).with_suffix(".npz")
+            if path.is_file():
+                with np.load(path, allow_pickle=False) as cache:
+                    for box, vector in zip(cache["boxes"], cache["features"]):
+                        item = (key, tuple(box))
+                        self.features[item] = vector
+                        self.features.move_to_end(item)
+                        if len(self.features) > 8192:
+                            self.features.popitem(last=False)
         return image, self.project.load_labels(key, w, h)
 
     def detect(self, key, image):
@@ -164,7 +204,8 @@ class Engine:
         return np.asarray(vectors, dtype=np.float32).reshape(-1, self.bank.features.shape[1])
 
     def suggest(self, key, image, box):
-        return self.knn.vote(self.encode_boxes(key, image, [box]), key)[0]
+        return self.knn.vote(self.encode_boxes(key, image, [box]), key,
+                             margin_threshold=self.settings.get("civil_margin"))[0]
 
     def restore_accepted(self, key):
         content = self.project.label_path(key).read_bytes()
@@ -175,10 +216,18 @@ class Engine:
         if path.is_file():
             with np.load(path, allow_pickle=False) as saved:
                 if saved["label_digest"].item() == digest:
-                    self.knn.replace(key, saved["features"], saved["labels"])
+                    vectors = saved["features"]
+                    self.knn.replace(key, vectors, saved["labels"])
+                    if self.settings.get("learn_manifest"):
+                        state = json.loads(self.project.progress_path(key).read_text())
+                        boxes = [tuple(b) for b, c in state["boxes"] if c is not None]
+                        for box, vector in zip(boxes, vectors):
+                            self.features[key, box] = vector
+                            if len(self.features) > 8192:
+                                self.features.popitem(last=False)
                     return
         image, instances = self.open_image(key)
-        self.learn(key, image, instances, content)
+        self.learn(key, image, [i for i in instances if i.class_id is not None], content)
 
     def learn(self, key, image, instances, content, vectors=None):
         labels = np.asarray([instance.class_id for instance in instances], dtype=np.int64)

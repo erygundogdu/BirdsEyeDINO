@@ -101,12 +101,51 @@ class Project:
                 [self.image_key(p) for p in images(self.settings["images"])])
         counts = {}
         for key in keys:
+            if not key or Path(key).anchor or ".." in Path(key).parts:
+                raise ValueError(f"Invalid image key: {key!r}")
             stem = str(Path(key).with_suffix("")).casefold()
             counts[stem] = counts.get(stem, 0) + 1
         self.label_conflicts = {key: counts[str(Path(key).with_suffix("")).casefold()] > 1 for key in keys}
+        if self.settings.get("review_source"):
+            self.source = json.loads((self.root / self.settings["review_source"]).read_text())
+            if self.settings.get("margin_snapshot"):
+                saved = json.loads((self.root / self.settings["margin_snapshot"]).read_text())
+                self.proposals = {
+                    key: {tuple(box): (prediction, flag, small) for box, prediction, flag, small in saved[key]}
+                    for key in keys
+                }
+            self.completed = {k for k in keys if not any(r.split()[0] == "1" for r in self.source[k].splitlines() if r.strip())}
+            for file in (self.root / "progress").rglob("*.json"):
+                state = json.loads(file.read_text())
+                if state["key"] not in self.label_conflicts:
+                    continue
+                if self.settings.get("margin_snapshot"):
+                    for box, proposal in state.get("drafts", []):
+                        self.proposals[state["key"]][tuple(box)] = tuple(proposal)
+                    self.update_proposals(state["key"], (tuple(b) for b, c in state["boxes"] if c is None))
+                if all(c is not None for _, c in state["boxes"]):
+                    self.completed.add(state["key"])
+                else:
+                    self.completed.discard(state["key"])
+            keys.sort(key=lambda k: k in self.completed)
         return keys
 
+    def update_proposals(self, key, pending):
+        remaining = set(pending)
+        self.proposals[key] = {box: result for box, result in self.proposals[key].items()
+                               if box in remaining}
+
+    def progress_path(self, key):
+        return self.root / "progress" / (key + ".json")
+
     def load_labels(self, key, width, height):
+        if self.settings.get("review_source"):
+            state = self.progress_path(key)
+            if state.exists():
+                return [Instance(tuple(b), c) for b, c in json.loads(state.read_text())["boxes"]]
+            rows = [line.split() for line in self.source[key].splitlines() if line.strip()]
+            return [Instance(from_yolo(tuple(map(float, coords)), width, height),
+                             None if c == "1" else int(c)) for c, *coords in rows]
         path = self.label_path(key)
         if not path.exists():
             return None
@@ -122,6 +161,14 @@ class Project:
         return result
 
     def save_labels(self, key, instances, width, height):
+        if self.settings.get("review_source"):
+            state = {"key": key, "boxes": [(i.box, i.class_id) for i in instances]}
+            if self.settings.get("proposal_export"):
+                state["drafts"] = [(i.box, self.proposals[key][i.box]) for i in instances
+                                   if i.class_id is None and i.box in self.proposals[key]]
+            write_json(self.progress_path(key), state)
+        if self.settings.get("proposal_export"):
+            self.export_proposals(key, instances, width, height)
         lines = []
         for instance in instances:
             if instance.class_id is None:
@@ -138,6 +185,22 @@ class Project:
             (self.root / manifest).with_suffix(".cache").unlink(missing_ok=True)
         atomic_write(path, lambda stream: stream.write(content))
         return content
+
+    def export_proposals(self, key, instances, width, height):
+        # Keep the complete YOLO draft separate from the confirmed-only KNN inputs.
+        path = self.root / self.settings["proposal_export"] / self.label_path(key).relative_to(self.root / "labels")
+        lines = []
+        for row in instances:
+            c = row.class_id
+            if c is None:
+                proposal = self.proposals[key].get(row.box)
+                if proposal is None:
+                    continue
+                c = proposal[0]
+            x, y, X, Y = row.box
+            coords = ((x+X)/(2*width), (y+Y)/(2*height), (X-x)/width, (Y-y)/height)
+            lines.append(str(c) + " " + " ".join(f"{v:.10f}" for v in coords) + "\n")
+        atomic_write(path, lambda f: f.write("".join(lines).encode("ascii")))
 
     def detection_path(self, key, size, checkpoint):
         source = (Path(self.settings["images"]) / key).stat()

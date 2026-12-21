@@ -62,6 +62,7 @@ class KNNIndex:
         self.labels = self.base_labels.new_empty(0)
         self.size = 0
         self.ranges = {}
+        self.excluded = {}
 
     def replace(self, key, features, labels):
         previous = self.ranges.pop(key, None)
@@ -90,9 +91,11 @@ class KNNIndex:
         self.size = end
 
     @torch.inference_mode()
-    def vote(self, features, key, k=5):
+    def vote(self, features, key, k=5, *, margin_threshold=None):
         queries = torch.as_tensor(features, device=self.device)
         scores = queries @ self.base.T
+        if key in self.excluded:
+            scores[:, self.excluded[key]] = -torch.inf
         labels = self.base_labels
         if self.size:
             extra_labels = self.labels[:self.size]
@@ -103,6 +106,11 @@ class KNNIndex:
                 extra[:, current] = -torch.inf
             scores = torch.cat((scores, extra), dim=1)
             labels = torch.cat((labels, extra_labels))
+        if margin_threshold is not None:
+            # Compare the closest examples across the entire eligible bank,
+            # including classes that did not make the top five.
+            maxima = torch.stack([scores.masked_fill(labels != c, -torch.inf).amax(dim=1)
+                                  for c in (1, 2)], dim=1).cpu().tolist()
         scores, indices = scores.topk(min(k, scores.shape[1]), dim=1)
         neighbor_labels = labels[indices].cpu().tolist()
         results = []
@@ -114,5 +122,10 @@ class KNNIndex:
                 weight = 1 / max(1 - min(max(score, -1), 1), 1e-6)
                 votes[label] = votes.get(label, 0) + weight
             winner = max(votes, key=lambda label: (votes[label], -label))
-            results.append((winner, votes[winner] / sum(votes.values())))
+            result = (winner, votes[winner] / sum(votes.values()))
+            if margin_threshold is not None:
+                civil, cargo = maxima[len(results)]
+                gap = civil - cargo if np.isfinite([civil, cargo]).all() else None
+                result += (civil, cargo, gap, winner == 1 and gap is not None and gap < margin_threshold)
+            results.append(result)
         return results

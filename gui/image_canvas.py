@@ -34,6 +34,8 @@ class ImageCanvas(QGraphicsView):
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.instances = []
         self.names = {}
+        self.proposals = {}
+        self.show_predictions = False
         self.current = self.mask_item = self.drag = self.pan = self.preview = None
         self.draw_mode = False
         self.width_px = self.height_px = 0
@@ -81,6 +83,11 @@ class ImageCanvas(QGraphicsView):
             editing = self.drag and self.drag[0] in ("move", "resize")
             box = self.preview if selected and editing and self.preview is not None else instance.box
             color = QColor("#75efd1" if selected else "#59bcae" if instance.class_id is not None else "#e8b176")
+            proposal = self.proposals.get(instance.box) if instance.class_id is None else None
+            if proposal and self.show_predictions and not selected:
+                color = QColor({0: "#c8a1ff", 1: "#72caff", 2: "#ffb354"}.get(proposal[0], "#e8b176"))
+            if proposal and proposal[1]:
+                color = QColor("#ff91b2" if selected else "#ff437c")
             pen = QPen(color, 2 if selected else 1)
             pen.setCosmetic(True)
             painter.setPen(pen)
@@ -90,8 +97,13 @@ class ImageCanvas(QGraphicsView):
                 painter.setBrush(color)
                 for x, y in self.corners(box):
                     painter.drawRect(QRectF(x-3/scale, y-3/scale, 6/scale, 6/scale))
-            if instance.class_id is not None or selected:
+            show_title = len(self.instances) <= 24 or (box[2]-box[0])*scale >= 68
+            if instance.class_id is not None or selected or (proposal and self.show_predictions and show_title):
                 title = self.names.get(str(instance.class_id), "Unconfirmed")
+                if proposal:
+                    title = self.names[str(proposal[0])] + "?"
+                    if proposal[1]:
+                        title += " · Review"
                 point = painter.transform().map(QPointF(box[0], box[1]))
                 painter.save()
                 painter.resetTransform()
