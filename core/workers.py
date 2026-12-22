@@ -47,6 +47,9 @@ class Engine:
         self.mask_bytes = 0
         self.bank = None
         self.knn = None
+        self.clip_scores = None
+        self.multi_encoder = None
+        self.multi_details = {}
 
     def encoder(self):
         if self.extractor is None:
@@ -75,8 +78,7 @@ class Engine:
                             if mask_path else np.zeros(len(self.bank.labels), dtype=bool))
                     base = FeatureBank.build(self.bank.features[mask], self.bank.labels[mask], self.bank.ids)
                     self.knn = KNNIndex(base, self.device)
-                    saved = [json.loads(f.read_text())["key"] for f in
-                             (self.project.root / "progress").rglob("*.json")]
+                    saved = self.project.saved_keys
                     for n, key in enumerate(saved):
                         if cancelled.is_set():
                             return None
@@ -168,6 +170,36 @@ class Engine:
                         if len(self.features) > 8192:
                             self.features.popitem(last=False)
         return image, self.project.load_labels(key, w, h)
+
+    def multiscale_predict(self, key, image, rows):
+        from core.multiscale import MultiClip, decisions, load_scores, views
+        boxes = [row.box for row in rows if row.class_id is None]
+        if not boxes:
+            return {}, {}
+        if self.clip_scores is None:
+            self.clip_scores = load_scores(self.project.root)
+        cache = self.clip_scores.setdefault(key, {})
+        missing = [b for b in boxes if b not in cache]
+        if missing:
+            if self.multi_encoder is None:
+                self.multi_encoder = MultiClip(self.settings["clip_checkpoint"])
+            for i in range(0, len(missing), 8):
+                batch = missing[i:i+8]
+                crops = [view for b in batch for view in views(image, b)]
+                cache.update(zip(batch, self.multi_encoder.encode(crops).reshape(-1, 3, 3)))
+        vectors = self.encode_boxes(key, image, boxes)
+        scores = np.stack([cache[b] for b in boxes])
+        return decisions(self.knn, key, boxes, vectors, scores,
+                         civil_split=key.startswith("YOLODIOR-R/"))
+
+    def open_review_image(self, key):
+        image, rows = self.open_image(key)
+        if self.settings.get("multiscale"):
+            drafts, self.multi_details = self.multiscale_predict(key, image, rows)
+            self.project.proposals[key] = drafts
+            h, w = image.shape[:2]
+            self.project.export_proposals(key, rows, w, h)
+        return image, rows
 
     def detect(self, key, image):
         size, checkpoint = self.settings["detector_size"], self.settings["detector_checkpoint"]

@@ -19,6 +19,7 @@ class LabelView(QWidget):
         self.names = self.project.settings["classes"]
         self.proposals = getattr(self.project, "proposals", None)
         self.vlm_review = bool(self.project.settings.get("proposal_export"))
+        self.multiscale = self.project.settings.get("multiscale", False)
         self.flag_counts = {}
         if self.proposals is not None:
             for key in keys:
@@ -55,6 +56,15 @@ class LabelView(QWidget):
                 self.scope.setItemText(1, "Priority review")
                 self.scope.setItemText(2, "Small priority boxes (≤64 px)")
                 self.scope.setToolTip("Priority boxes were hard to identify visually. All proposals have a class.")
+            if self.multiscale:
+                self.scope.setToolTip("DINO and CLIP disagree or the top two ensemble scores differ by less than 0.15.")
+                self.dataset = QComboBox()
+                self.dataset.addItem("All datasets", "")
+                for name, prefix in [("DIOR", "YOLODIOR-R/"), ("Bartin", "BARTIN_GEMI_SPLIT/"),
+                                     ("ShipRSImageNet", "ShipRSImageNet/")]:
+                    self.dataset.addItem(name, prefix)
+                self.dataset.currentIndexChanged.connect(self.change_scope)
+                row.addWidget(self.dataset)
             row.addWidget(self.scope)
         row.addWidget(self.browser, 1)
         nav = QHBoxLayout()
@@ -97,7 +107,7 @@ class LabelView(QWidget):
             self.scope.currentIndexChanged.connect(self.change_scope)
             self.predictions.toggled.connect(self.toggle_predictions)
             if self.vlm_review:
-                self.predictions.setText("VLM labels")
+                self.predictions.setText("Ensemble labels" if self.multiscale else "VLM labels")
                 self.predictions.setChecked(True)
             self.next_flag.clicked.connect(self.next_flagged)
             shortcut = QShortcut(QKeySequence("Alt+N"), self)
@@ -120,7 +130,7 @@ class LabelView(QWidget):
         self.coords.setObjectName("muted")
         self.coords.setWordWrap(True)
         row.addWidget(self.coords)
-        heading = QLabel("KNN suggestion")
+        heading = QLabel("DINO + CLIP" if self.multiscale else "KNN suggestion")
         heading.setObjectName("muted")
         self.suggestion = QLabel("—")
         self.suggestion.setWordWrap(True)
@@ -258,6 +268,8 @@ class LabelView(QWidget):
             if self.proposals is not None and count:
                 item.setText(self.item_text(key))
             hide = search.casefold() not in key.casefold() or (mode > 0 and not count)
+            if self.multiscale:
+                hide = hide or not key.startswith(self.dataset.currentData())
             item.setHidden(hide)
             if not hide:
                 visible += 1
@@ -311,13 +323,17 @@ class LabelView(QWidget):
         self.filename.setText(key)
         self.message("Opening image…")
         self.update_actions()
-        self.queue(lambda: self.engine.open_image(key), self.image_loaded, priority=3)
+        self.queue(lambda: self.engine.open_review_image(key), self.image_loaded, priority=3)
 
     def image_loaded(self, result):
         image, saved = result
         self.image = image
         self.canvas.load(image)
         key = self.key
+        if self.multiscale:
+            self.count_flags(key)
+            self.items[key].setText(self.item_text(key))
+            self.filter(self.search.text())
         if key in self.drafts:
             self.drafts.move_to_end(key)
             self.image_ready(self.drafts[key])
@@ -423,7 +439,19 @@ class LabelView(QWidget):
         if self.vlm_review and self.instance.box in self.proposals[self.key]:
             proposed = self.proposals[self.key][self.instance.box][0]
             text = f"VLM draft · {self.names[str(proposed)]}\nKNN · " + text
-        if details and details[2] is not None:
+            if self.multiscale:
+                text = f"Ensemble | {self.names[str(proposed)]}\nDINO 5-NN | {self.names[str(knn)]} {confidence:.1%}"
+                scores = self.engine.multi_details.get(self.instance.box)
+                if scores:
+                    cosine, mix, vote = scores
+                    if self.key.startswith("YOLODIOR-R/"):
+                        cosine = [-float("inf"), *cosine[1:]]
+                        dino = vote.index(max(vote))
+                        text = (f"Ensemble | {self.names[str(proposed)]}\nCivil / Cargo split"
+                                f"\nDINO 5-NN | {self.names[str(dino)]} {vote[dino]:.1%}")
+                    text += "\nCLIP | " + self.names[str(cosine.index(max(cosine)))]
+                    text += "\nMilitary   Civil   Cargo\n" + "   ".join(f"{v:.3f}" for v in mix)
+        if not self.multiscale and details and details[2] is not None:
             civil, cargo, gap, flag = details
             text += f"\nCivil {civil:.4f}   Cargo {cargo:.4f}\nCivil − Cargo  {gap:+.4f}"
             if flag:

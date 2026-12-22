@@ -91,7 +91,7 @@ class KNNIndex:
         self.size = end
 
     @torch.inference_mode()
-    def vote(self, features, key, k=5, *, margin_threshold=None):
+    def vote(self, features, key, k=5, *, margin_threshold=None, class_count=None, skip_military=False):
         queries = torch.as_tensor(features, device=self.device)
         scores = queries @ self.base.T
         if key in self.excluded:
@@ -106,6 +106,8 @@ class KNNIndex:
                 extra[:, current] = -torch.inf
             scores = torch.cat((scores, extra), dim=1)
             labels = torch.cat((labels, extra_labels))
+        if skip_military:
+            scores[:, labels == 0] = -torch.inf
         if margin_threshold is not None:
             # Compare the closest examples across the entire eligible bank,
             # including classes that did not make the top five.
@@ -121,6 +123,12 @@ class KNNIndex:
                     continue
                 weight = 1 / max(1 - min(max(score, -1), 1), 1e-6)
                 votes[label] = votes.get(label, 0) + weight
+            if class_count is not None:
+                total = sum(votes.values())
+                if not total:
+                    raise ValueError("No eligible reference examples")
+                results.append([votes.get(i, 0.) / total for i in range(class_count)])
+                continue
             winner = max(votes, key=lambda label: (votes[label], -label))
             result = (winner, votes[winner] / sum(votes.values()))
             if margin_threshold is not None:

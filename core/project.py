@@ -115,13 +115,19 @@ class Project:
                     for key in keys
                 }
             self.completed = {k for k in keys if not any(r.split()[0] == "1" for r in self.source[k].splitlines() if r.strip())}
+            self.saved_keys = []
             for file in (self.root / "progress").rglob("*.json"):
                 state = json.loads(file.read_text())
                 if state["key"] not in self.label_conflicts:
                     continue
+                self.saved_keys.append(state["key"])
                 if self.settings.get("margin_snapshot"):
                     for box, proposal in state.get("drafts", []):
-                        self.proposals[state["key"]][tuple(box)] = tuple(proposal)
+                        choices = self.proposals[state["key"]]
+                        if self.settings.get("multiscale"):
+                            choices.setdefault(tuple(box), tuple(proposal))
+                        else:
+                            choices[tuple(box)] = tuple(proposal)
                     self.update_proposals(state["key"], (tuple(b) for b, c in state["boxes"] if c is None))
                 if all(c is not None for _, c in state["boxes"]):
                     self.completed.add(state["key"])
